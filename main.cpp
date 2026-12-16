@@ -14,7 +14,7 @@ static const char *TAG = "CC1101_TEST";
 #define PIN_CC1101_CSN   GPIO_NUM_21
 #define PIN_CC1101_GDO0  GPIO_NUM_20
 #define PIN_CC1101_GDO2  GPIO_NUM_10
-#define PIN_CC1101_MISO  GPIO_NUM_9   // SO
+#define PIN_CC1101_MISO  GPIO_NUM_6   // SO
 #define PIN_CC1101_SCLK  GPIO_NUM_8   // SCLK
 #define PIN_CC1101_MOSI  GPIO_NUM_7   // SI
 
