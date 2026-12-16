@@ -1,8 +1,1 @@
-CONFIG_IDF_TARGET="esp32c3"
-CONFIG_FREERTOS_HZ=1000
-
-# Xuat console log qua USB Serial/JTAG de khong xung dot voi UART1 (GPIO3/4)
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
-
-# WiFi stack
-CONFIG_ESP_WIFI_ENABLED=y
