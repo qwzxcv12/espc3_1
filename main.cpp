@@ -43,6 +43,18 @@ static const char *TAG = "CC1101_TEST";
 static spi_device_handle_t cc1101_spi = NULL;
 
 static void cc1101_init_gpio_and_spi(void) {
+    // Reset all pins to clear any default UART0 / strapping / peripheral mux
+    gpio_reset_pin(PIN_CC1101_CSN);
+    gpio_reset_pin(PIN_CC1101_GDO0);
+    gpio_reset_pin(PIN_CC1101_GDO2);
+    gpio_reset_pin(PIN_CC1101_MISO);
+    gpio_reset_pin(PIN_CC1101_SCLK);
+    gpio_reset_pin(PIN_CC1101_MOSI);
+
+    // Manual CSN output (HIGH = idle)
+    gpio_set_direction(PIN_CC1101_CSN, GPIO_MODE_OUTPUT);
+    gpio_set_level(PIN_CC1101_CSN, 1);
+
     // Configure GDO0 and GDO2 as inputs
     gpio_config_t io_conf = {};
     io_conf.intr_type = GPIO_INTR_DISABLE;
@@ -52,7 +64,7 @@ static void cc1101_init_gpio_and_spi(void) {
     io_conf.pull_up_en = GPIO_PULLUP_DISABLE;
     ESP_ERROR_CHECK(gpio_config(&io_conf));
 
-    // Configure SPI2_HOST (FSPI)
+    // Configure SPI2_HOST (FSPI) with manual CSN (-1)
     spi_bus_config_t buscfg = {};
     buscfg.mosi_io_num = PIN_CC1101_MOSI;
     buscfg.miso_io_num = PIN_CC1101_MISO;
@@ -64,11 +76,27 @@ static void cc1101_init_gpio_and_spi(void) {
     spi_device_interface_config_t devcfg = {};
     devcfg.clock_speed_hz = 1 * 1000 * 1000; // 1 MHz safe for initial test
     devcfg.mode = 0;                         // SPI Mode 0 (CPOL=0, CPHA=0)
-    devcfg.spics_io_num = PIN_CC1101_CSN;
+    devcfg.spics_io_num = -1;                // Manual CSN control
     devcfg.queue_size = 4;
 
     ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &buscfg, SPI_DMA_CH_AUTO));
     ESP_ERROR_CHECK(spi_bus_add_device(SPI2_HOST, &devcfg, &cc1101_spi));
+}
+
+static bool cc1101_cs_select(void) {
+    gpio_set_level(PIN_CC1101_CSN, 0);
+    // CC1101 datasheet: wait for SO (MISO) to go LOW after CSN goes LOW
+    for (int i = 0; i < 5000; i++) {
+        if (gpio_get_level(PIN_CC1101_MISO) == 0) {
+            return true;
+        }
+        esp_rom_delay_us(1);
+    }
+    return false;
+}
+
+static void cc1101_cs_deselect(void) {
+    gpio_set_level(PIN_CC1101_CSN, 1);
 }
 
 static uint8_t cc1101_strobe(uint8_t strobe) {
@@ -78,7 +106,9 @@ static uint8_t cc1101_strobe(uint8_t strobe) {
     t.length = 8;
     t.tx_buffer = &tx;
     t.rx_buffer = &rx;
+    cc1101_cs_select();
     ESP_ERROR_CHECK(spi_device_polling_transmit(cc1101_spi, &t));
+    cc1101_cs_deselect();
     return rx; // Status byte
 }
 
@@ -93,7 +123,9 @@ static uint8_t cc1101_read_reg(uint8_t addr, bool is_status_reg) {
     t.length = 16; // 2 bytes: header + dummy
     t.tx_buffer = tx;
     t.rx_buffer = rx;
+    cc1101_cs_select();
     ESP_ERROR_CHECK(spi_device_polling_transmit(cc1101_spi, &t));
+    cc1101_cs_deselect();
     return rx[1];
 }
 
@@ -102,7 +134,9 @@ static void cc1101_write_reg(uint8_t addr, uint8_t value) {
     spi_transaction_t t = {};
     t.length = 16;
     t.tx_buffer = tx;
+    cc1101_cs_select();
     ESP_ERROR_CHECK(spi_device_polling_transmit(cc1101_spi, &t));
+    cc1101_cs_deselect();
 }
 
 extern "C" void app_main(void) {
