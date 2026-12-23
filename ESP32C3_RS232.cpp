@@ -123,17 +123,17 @@ extern "C" void app_main(void) {
     si446x_reset();
 
     uint8_t info[8] = {0};
-    if (si446x_get_part_info(info)) {
-        uint16_t part = ((uint16_t)info[1] << 8) | info[2];
-        ESP_LOGI(TAG, "[OK] Si446x detected!");
-        ESP_LOGI(TAG, "CHIPREV=0x%02X | PART=0x%04X (e.g. 4463/4464) | PBUILD=0x%02X | ROMID=0x%02X",
-                 info[0], part, info[3], info[7]);
-    } else {
-        ESP_LOGE(TAG, "[FAIL] CTS timeout. Check 3.3V power, SDN (GPIO20), and SPI wiring.");
-    }
+    bool part_ok = si446x_get_part_info(info);
+    uint16_t part = ((uint16_t)info[1] << 8) | info[2];
 
     while (1) {
-        ESP_LOGI(TAG, "nIRQ (GPIO%d) = %d", PIN_SI446X_NIRQ, gpio_get_level(PIN_SI446X_NIRQ));
+        if (part_ok) {
+            ESP_LOGI(TAG, "[OK] PART=0x%04X CHIPREV=0x%02X PBUILD=0x%02X ROMID=0x%02X | nIRQ=%d",
+                     part, info[0], info[3], info[7], gpio_get_level(PIN_SI446X_NIRQ));
+        } else {
+            ESP_LOGE(TAG, "[FAIL] CTS timeout (SDO/MISO=%d) | nIRQ=%d",
+                     gpio_get_level(PIN_SI446X_MISO), gpio_get_level(PIN_SI446X_NIRQ));
+        }
         vTaskDelay(pdMS_TO_TICKS(2000));
     }
 }
