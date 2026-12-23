@@ -26,12 +26,15 @@ static const char *TAG = "SI4464_LEARN";
 #define CMD_POWER_UP         0x02
 #define CMD_SET_PROPERTY     0x11
 #define CMD_GPIO_PIN_CFG     0x13
+#define CMD_GET_MODEM_STATUS 0x22
 #define CMD_START_RX         0x32
 #define CMD_READ_CMD_BUFF    0x44
 
 static spi_device_handle_t si_spi = NULL;
 static QueueHandle_t rf_code_queue = NULL;
 static volatile uint32_t edge_count = 0;
+static volatile uint16_t sample_pulses[12] = {0};
+static volatile uint8_t sample_idx = 0;
 
 // ============================================================================
 // Si4464 SPI Helpers
@@ -158,6 +161,10 @@ static void IRAM_ATTR rxdata_isr_handler(void *arg) {
     uint32_t dur = (uint32_t)(now - last_time);
     last_time = now;
 
+    if (sample_idx < 12 && dur > 50 && dur < 30000) {
+        sample_pulses[sample_idx++] = (uint16_t)dur;
+    }
+
     int level = gpio_get_level(PIN_SI446X_RXDATA);
 
     if (level == 1) {
@@ -253,8 +260,31 @@ extern "C" void app_main(void) {
         } else {
             uint32_t edges = edge_count;
             edge_count = 0;
-            ESP_LOGI(TAG, "Dang cho... Edges/s=%lu | GPIO5=%d",
-                     (unsigned long)edges, gpio_get_level(PIN_SI446X_RXDATA));
+
+            // Read current RSSI via GET_MODEM_STATUS
+            uint8_t tx[10] = { CMD_READ_CMD_BUFF, 0 };
+            uint8_t rx[10] = { 0 };
+            uint8_t get_modem[2] = { CMD_GET_MODEM_STATUS, 0x00 };
+            si446x_cmd(get_modem, sizeof(get_modem));
+            spi_transaction_t t = {};
+            t.length = 80;
+            t.tx_buffer = tx;
+            t.rx_buffer = rx;
+            gpio_set_level(PIN_SI446X_NSEL, 0);
+            spi_device_polling_transmit(si_spi, &t);
+            gpio_set_level(PIN_SI446X_NSEL, 1);
+            int rssi_dbm = (rx[1] == 0xFF) ? ((int)rx[4] / 2 - 134) : -999;
+
+            if (sample_idx > 0) {
+                uint8_t n = sample_idx;
+                printf("RSSI=%d dBm | Edges=%lu | Pulses(us): ", rssi_dbm, (unsigned long)edges);
+                for (uint8_t i = 0; i < n; i++) printf("%u ", sample_pulses[i]);
+                printf("\n");
+                sample_idx = 0;
+            } else {
+                ESP_LOGI(TAG, "RSSI=%d dBm | Edges=%lu | GPIO5=%d",
+                         rssi_dbm, (unsigned long)edges, gpio_get_level(PIN_SI446X_RXDATA));
+            }
         }
     }
 }
