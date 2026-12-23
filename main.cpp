@@ -33,7 +33,7 @@ static const char *TAG = "SI4464_LEARN";
 static spi_device_handle_t si_spi = NULL;
 static QueueHandle_t rf_code_queue = NULL;
 static volatile uint32_t edge_count = 0;
-static volatile uint16_t sample_pulses[12] = {0};
+static volatile uint16_t sample_pulses[32] = {0};
 static volatile uint8_t sample_idx = 0;
 
 // ============================================================================
@@ -161,7 +161,7 @@ static void IRAM_ATTR rxdata_isr_handler(void *arg) {
     uint32_t dur = (uint32_t)(now - last_time);
     last_time = now;
 
-    if (sample_idx < 12 && dur > 50 && dur < 30000) {
+    if (sample_idx < 32 && dur > 50 && dur < 30000) {
         sample_pulses[sample_idx++] = (uint16_t)dur;
     }
 
@@ -277,13 +277,31 @@ extern "C" void app_main(void) {
 
             if (sample_idx > 0) {
                 uint8_t n = sample_idx;
-                printf("RSSI=%d dBm | Edges=%lu | Pulses(us): ", rssi_dbm, (unsigned long)edges);
+                uint16_t min_p = 65535, max_p = 0;
+                int sync_cnt = 0;
+                for (uint8_t i = 0; i < n; i++) {
+                    uint16_t p = sample_pulses[i];
+                    if (p > 3000) sync_cnt++;
+                    else {
+                        if (p < min_p) min_p = p;
+                        if (p > max_p) max_p = p;
+                    }
+                }
+                const char *guess = "Nhieu / Chua ro chuan";
+                if (edges >= 30 && min_p >= 150 && max_p <= 1800) {
+                    if (sync_cnt >= 1 && max_p > min_p * 2) {
+                        guess = "Co the la EV1527 / PT2262 (Fixed Code OOK)";
+                    } else if (max_p <= min_p * 2 + 150) {
+                        guess = "Co the la HCS301 / Rolling Code (hoac Manchester)";
+                    }
+                }
+                printf("RSSI=%d dBm | Edges=%lu | Loai: %s\n  Pulses(us): ",
+                       rssi_dbm, (unsigned long)edges, guess);
                 for (uint8_t i = 0; i < n; i++) printf("%u ", sample_pulses[i]);
                 printf("\n");
                 sample_idx = 0;
             } else {
-                ESP_LOGI(TAG, "RSSI=%d dBm | Edges=%lu | GPIO5=%d",
-                         rssi_dbm, (unsigned long)edges, gpio_get_level(PIN_SI446X_RXDATA));
+                ESP_LOGI(TAG, "RSSI=%d dBm | Edges=0 (Chua thay song 433.92 MHz)", rssi_dbm);
             }
         }
     }
