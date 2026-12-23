@@ -6,189 +6,134 @@
 #include "driver/spi_master.h"
 #include "driver/gpio.h"
 
-static const char *TAG = "CC1101_TEST";
+static const char *TAG = "SI446X_TEST";
 
 // ============================================================================
-// Pinout: ESP32-C3 SuperMini <-> CC1101
+// Pinout: ESP32-C3 SuperMini <-> Si4464/63/61/60 (QFN-20)
 // ============================================================================
-#define PIN_CC1101_CSN   GPIO_NUM_21
-#define PIN_CC1101_GDO0  GPIO_NUM_20
-#define PIN_CC1101_GDO2  GPIO_NUM_10
-#define PIN_CC1101_MISO  GPIO_NUM_6   // SO
-#define PIN_CC1101_SCLK  GPIO_NUM_8   // SCLK
-#define PIN_CC1101_MOSI  GPIO_NUM_7   // SI
+#define PIN_SI446X_NSEL  GPIO_NUM_21  // nSEL (CS)
+#define PIN_SI446X_SDN   GPIO_NUM_20  // SDN (Shutdown: HIGH = off, LOW = active)
+#define PIN_SI446X_NIRQ  GPIO_NUM_10  // nIRQ (Interrupt, active LOW)
+#define PIN_SI446X_MISO  GPIO_NUM_6   // SDO
+#define PIN_SI446X_SCLK  GPIO_NUM_8   // SCLK
+#define PIN_SI446X_MOSI  GPIO_NUM_7   // SDI
 
-// ============================================================================
-// CC1101 SPI Flags, Strobes & Registers
-// ============================================================================
-#define CC1101_WRITE_SINGLE  0x00
-#define CC1101_READ_SINGLE   0x80
-#define CC1101_READ_BURST    0xC0  // Required for Status Registers (0x30 - 0x3D)
+// Si446x Commands
+#define SI446X_CMD_PART_INFO     0x01
+#define SI446X_CMD_READ_CMD_BUFF 0x44
 
-// Command Strobes
-#define CC1101_SRES          0x30  // Reset chip
-#define CC1101_SRX           0x34  // Enable RX
-#define CC1101_SIDLE         0x36  // Exit RX / TX, turn off frequency synthesizer
+static spi_device_handle_t si_spi = NULL;
 
-// Config Registers (for Read/Write test)
-#define CC1101_REG_PKTLEN    0x06
-#define CC1101_REG_FREQ2     0x0D
+static void si446x_init_gpio_and_spi(void) {
+    gpio_reset_pin(PIN_SI446X_NSEL);
+    gpio_reset_pin(PIN_SI446X_SDN);
+    gpio_reset_pin(PIN_SI446X_NIRQ);
+    gpio_reset_pin(PIN_SI446X_MISO);
+    gpio_reset_pin(PIN_SI446X_SCLK);
+    gpio_reset_pin(PIN_SI446X_MOSI);
 
-// Status Registers (0x30 - 0x3D)
-#define CC1101_STAT_PARTNUM    0x30  // Expected: 0x00
-#define CC1101_STAT_VERSION    0x31  // Expected: 0x14 (or 0x04)
-#define CC1101_STAT_RSSI       0x34
-#define CC1101_STAT_MARCSTATE  0x35  // 0x01 = IDLE, 0x0D = RX
+    // nSEL = OUTPUT, idle HIGH
+    gpio_set_direction(PIN_SI446X_NSEL, GPIO_MODE_OUTPUT);
+    gpio_set_level(PIN_SI446X_NSEL, 1);
 
-static spi_device_handle_t cc1101_spi = NULL;
+    // SDN = OUTPUT, start HIGH (shutdown)
+    gpio_set_direction(PIN_SI446X_SDN, GPIO_MODE_OUTPUT);
+    gpio_set_level(PIN_SI446X_SDN, 1);
 
-static void cc1101_init_gpio_and_spi(void) {
-    // Reset all pins to clear any default UART0 / strapping / peripheral mux
-    gpio_reset_pin(PIN_CC1101_CSN);
-    gpio_reset_pin(PIN_CC1101_GDO0);
-    gpio_reset_pin(PIN_CC1101_GDO2);
-    gpio_reset_pin(PIN_CC1101_MISO);
-    gpio_reset_pin(PIN_CC1101_SCLK);
-    gpio_reset_pin(PIN_CC1101_MOSI);
+    // nIRQ = INPUT
+    gpio_set_direction(PIN_SI446X_NIRQ, GPIO_MODE_INPUT);
 
-    // Manual CSN output (HIGH = idle)
-    gpio_set_direction(PIN_CC1101_CSN, GPIO_MODE_OUTPUT);
-    gpio_set_level(PIN_CC1101_CSN, 1);
-
-    // Configure GDO0 and GDO2 as inputs
-    gpio_config_t io_conf = {};
-    io_conf.intr_type = GPIO_INTR_DISABLE;
-    io_conf.mode = GPIO_MODE_INPUT;
-    io_conf.pin_bit_mask = (1ULL << PIN_CC1101_GDO0) | (1ULL << PIN_CC1101_GDO2);
-    io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
-    io_conf.pull_up_en = GPIO_PULLUP_DISABLE;
-    ESP_ERROR_CHECK(gpio_config(&io_conf));
-
-    // Configure SPI2_HOST (FSPI) with manual CSN (-1)
+    // SPI2_HOST (Mode 0, 1 MHz)
     spi_bus_config_t buscfg = {};
-    buscfg.mosi_io_num = PIN_CC1101_MOSI;
-    buscfg.miso_io_num = PIN_CC1101_MISO;
-    buscfg.sclk_io_num = PIN_CC1101_SCLK;
+    buscfg.mosi_io_num = PIN_SI446X_MOSI;
+    buscfg.miso_io_num = PIN_SI446X_MISO;
+    buscfg.sclk_io_num = PIN_SI446X_SCLK;
     buscfg.quadwp_io_num = -1;
     buscfg.quadhd_io_num = -1;
     buscfg.max_transfer_sz = 64;
 
     spi_device_interface_config_t devcfg = {};
-    devcfg.clock_speed_hz = 1 * 1000 * 1000; // 1 MHz safe for initial test
-    devcfg.mode = 0;                         // SPI Mode 0 (CPOL=0, CPHA=0)
-    devcfg.spics_io_num = -1;                // Manual CSN control
+    devcfg.clock_speed_hz = 1 * 1000 * 1000;
+    devcfg.mode = 0;
+    devcfg.spics_io_num = -1; // Manual nSEL
     devcfg.queue_size = 4;
 
     ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &buscfg, SPI_DMA_CH_AUTO));
-    ESP_ERROR_CHECK(spi_bus_add_device(SPI2_HOST, &devcfg, &cc1101_spi));
+    ESP_ERROR_CHECK(spi_bus_add_device(SPI2_HOST, &devcfg, &si_spi));
 }
 
-static bool cc1101_cs_select(void) {
-    gpio_set_level(PIN_CC1101_CSN, 0);
-    // CC1101 datasheet: wait for SO (MISO) to go LOW after CSN goes LOW
-    for (int i = 0; i < 5000; i++) {
-        if (gpio_get_level(PIN_CC1101_MISO) == 0) {
+static void si446x_reset(void) {
+    // Pulse SDN HIGH >= 10us, then LOW and wait for POR
+    gpio_set_level(PIN_SI446X_SDN, 1);
+    vTaskDelay(pdMS_TO_TICKS(10));
+    gpio_set_level(PIN_SI446X_SDN, 0);
+    vTaskDelay(pdMS_TO_TICKS(20));
+}
+
+static bool si446x_wait_cts(uint8_t *rx_buf, size_t rx_len) {
+    for (int attempt = 0; attempt < 50; attempt++) {
+        uint8_t tx[16] = {0};
+        uint8_t rx[16] = {0};
+        tx[0] = SI446X_CMD_READ_CMD_BUFF;
+
+        spi_transaction_t t = {};
+        t.length = (2 + rx_len) * 8; // 0x44 + CTS + payload
+        t.tx_buffer = tx;
+        t.rx_buffer = rx;
+
+        gpio_set_level(PIN_SI446X_NSEL, 0);
+        ESP_ERROR_CHECK(spi_device_polling_transmit(si_spi, &t));
+        gpio_set_level(PIN_SI446X_NSEL, 1);
+
+        if (rx[1] == 0xFF) {
+            if (rx_buf && rx_len > 0) {
+                for (size_t i = 0; i < rx_len; i++) {
+                    rx_buf[i] = rx[2 + i];
+                }
+            }
             return true;
         }
-        esp_rom_delay_us(1);
+        vTaskDelay(pdMS_TO_TICKS(1));
     }
     return false;
 }
 
-static void cc1101_cs_deselect(void) {
-    gpio_set_level(PIN_CC1101_CSN, 1);
-}
-
-static uint8_t cc1101_strobe(uint8_t strobe) {
-    uint8_t tx = strobe;
-    uint8_t rx = 0;
+static bool si446x_get_part_info(uint8_t *out8) {
+    uint8_t cmd = SI446X_CMD_PART_INFO;
     spi_transaction_t t = {};
     t.length = 8;
-    t.tx_buffer = &tx;
-    t.rx_buffer = &rx;
-    cc1101_cs_select();
-    ESP_ERROR_CHECK(spi_device_polling_transmit(cc1101_spi, &t));
-    cc1101_cs_deselect();
-    return rx; // Status byte
-}
+    t.tx_buffer = &cmd;
 
-static uint8_t cc1101_read_reg(uint8_t addr, bool is_status_reg) {
-    uint8_t tx[2] = {
-        (uint8_t)(addr | (is_status_reg ? CC1101_READ_BURST : CC1101_READ_SINGLE)),
-        0x00
-    };
-    uint8_t rx[2] = {0, 0};
+    gpio_set_level(PIN_SI446X_NSEL, 0);
+    ESP_ERROR_CHECK(spi_device_polling_transmit(si_spi, &t));
+    gpio_set_level(PIN_SI446X_NSEL, 1);
 
-    spi_transaction_t t = {};
-    t.length = 16; // 2 bytes: header + dummy
-    t.tx_buffer = tx;
-    t.rx_buffer = rx;
-    cc1101_cs_select();
-    ESP_ERROR_CHECK(spi_device_polling_transmit(cc1101_spi, &t));
-    cc1101_cs_deselect();
-    return rx[1];
-}
-
-static void cc1101_write_reg(uint8_t addr, uint8_t value) {
-    uint8_t tx[2] = { (uint8_t)(addr | CC1101_WRITE_SINGLE), value };
-    spi_transaction_t t = {};
-    t.length = 16;
-    t.tx_buffer = tx;
-    cc1101_cs_select();
-    ESP_ERROR_CHECK(spi_device_polling_transmit(cc1101_spi, &t));
-    cc1101_cs_deselect();
+    return si446x_wait_cts(out8, 8);
 }
 
 extern "C" void app_main(void) {
-    // Wait briefly for USB Serial/JTAG to enumerate
     vTaskDelay(pdMS_TO_TICKS(1500));
 
-    ESP_LOGI(TAG, "=== ESP32-C3 SuperMini <-> CC1101 Test ===");
-    ESP_LOGI(TAG, "Pins: CSN=%d, SCLK=%d, MOSI(SI)=%d, MISO(SO)=%d, GDO0=%d, GDO2=%d",
-             PIN_CC1101_CSN, PIN_CC1101_SCLK, PIN_CC1101_MOSI,
-             PIN_CC1101_MISO, PIN_CC1101_GDO0, PIN_CC1101_GDO2);
+    ESP_LOGI(TAG, "=== ESP32-C3 SuperMini <-> Si446x Test ===");
+    ESP_LOGI(TAG, "Pins: nSEL=%d, SDN=%d, nIRQ=%d, SCLK=%d, SDI(MOSI)=%d, SDO(MISO)=%d",
+             PIN_SI446X_NSEL, PIN_SI446X_SDN, PIN_SI446X_NIRQ,
+             PIN_SI446X_SCLK, PIN_SI446X_MOSI, PIN_SI446X_MISO);
 
-    cc1101_init_gpio_and_spi();
-    vTaskDelay(pdMS_TO_TICKS(10));
+    si446x_init_gpio_and_spi();
+    si446x_reset();
 
-    // 1. Reset CC1101
-    cc1101_strobe(CC1101_SRES);
-    vTaskDelay(pdMS_TO_TICKS(10));
-
-    // 2. Read PARTNUM & VERSION
-    uint8_t partnum = cc1101_read_reg(CC1101_STAT_PARTNUM, true);
-    uint8_t version = cc1101_read_reg(CC1101_STAT_VERSION, true);
-    ESP_LOGI(TAG, "PARTNUM = 0x%02X (expected 0x00)", partnum);
-    ESP_LOGI(TAG, "VERSION = 0x%02X (expected 0x14 or 0x04)", version);
-
-    if (partnum == 0x00 && (version == 0x14 || version == 0x04)) {
-        ESP_LOGI(TAG, "[OK] CC1101 SPI communication verified!");
+    uint8_t info[8] = {0};
+    if (si446x_get_part_info(info)) {
+        uint16_t part = ((uint16_t)info[1] << 8) | info[2];
+        ESP_LOGI(TAG, "[OK] Si446x detected!");
+        ESP_LOGI(TAG, "CHIPREV=0x%02X | PART=0x%04X (e.g. 4463/4464) | PBUILD=0x%02X | ROMID=0x%02X",
+                 info[0], part, info[3], info[7]);
     } else {
-        ESP_LOGE(TAG, "[FAIL] Unexpected PARTNUM/VERSION. Check 3.3V power & SPI wiring.");
+        ESP_LOGE(TAG, "[FAIL] CTS timeout. Check 3.3V power, SDN (GPIO20), and SPI wiring.");
     }
 
-    // 3. Test Config Register Write/Read
-    cc1101_write_reg(CC1101_REG_PKTLEN, 0x2A);
-    uint8_t pktlen_read = cc1101_read_reg(CC1101_REG_PKTLEN, false);
-    ESP_LOGI(TAG, "Write/Read PKTLEN: wrote 0x2A, read 0x%02X -> %s",
-             pktlen_read, (pktlen_read == 0x2A) ? "OK" : "FAIL");
-
-    // 4. Test State Transition: IDLE -> RX and monitor RSSI
-    cc1101_strobe(CC1101_SIDLE);
-    vTaskDelay(pdMS_TO_TICKS(5));
-    uint8_t state_idle = cc1101_read_reg(CC1101_STAT_MARCSTATE, true) & 0x1F;
-
-    cc1101_strobe(CC1101_SRX);
-    vTaskDelay(pdMS_TO_TICKS(5));
-    uint8_t state_rx = cc1101_read_reg(CC1101_STAT_MARCSTATE, true) & 0x1F;
-    ESP_LOGI(TAG, "MARCSTATE: IDLE=0x%02X (exp 0x01), RX=0x%02X (exp 0x0D)", state_idle, state_rx);
-
     while (1) {
-        uint8_t rssi_raw = cc1101_read_reg(CC1101_STAT_RSSI, true);
-        int rssi_dbm = (rssi_raw >= 128) ? ((int)rssi_raw - 256) / 2 - 74 : ((int)rssi_raw / 2) - 74;
-        int gdo0 = gpio_get_level(PIN_CC1101_GDO0);
-        int gdo2 = gpio_get_level(PIN_CC1101_GDO2);
-        ESP_LOGI(TAG, "RX RSSI: %d dBm (raw 0x%02X) | GDO0=%d GDO2=%d", rssi_dbm, rssi_raw, gdo0, gdo2);
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        ESP_LOGI(TAG, "nIRQ (GPIO%d) = %d", PIN_SI446X_NIRQ, gpio_get_level(PIN_SI446X_NIRQ));
+        vTaskDelay(pdMS_TO_TICKS(2000));
     }
 }
