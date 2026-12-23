@@ -28,6 +28,7 @@ static const char *TAG = "SI4464_315";
 #define CMD_GPIO_PIN_CFG     0x13
 #define CMD_GET_MODEM_STATUS 0x22
 #define CMD_START_RX         0x32
+#define CMD_CHANGE_STATE     0x34
 #define CMD_READ_CMD_BUFF    0x44
 
 static spi_device_handle_t si_spi = NULL;
@@ -111,7 +112,27 @@ static bool si446x_cmd(const uint8_t *cmd, size_t cmd_len, uint8_t *resp, size_t
     return si446x_wait_cts(resp, resp_len);
 }
 
-static void si446x_start_ook_315_rx(void) {
+static void si446x_set_ook_freq(bool is_433) {
+    const uint8_t ready[] = { CMD_CHANGE_STATE, 0x03 };
+    si446x_cmd(ready, sizeof(ready), NULL, 0);
+
+    if (is_433) {
+        const uint8_t band[] = { CMD_SET_PROPERTY, 0x20, 0x01, 0x51, 0x0A };
+        const uint8_t freq[] = { CMD_SET_PROPERTY, 0x40, 0x04, 0x00, 0x39, 0x06, 0xD9, 0x16 };
+        si446x_cmd(band, sizeof(band), NULL, 0);
+        si446x_cmd(freq, sizeof(freq), NULL, 0);
+    } else {
+        const uint8_t band[] = { CMD_SET_PROPERTY, 0x20, 0x01, 0x51, 0x0B };
+        const uint8_t freq[] = { CMD_SET_PROPERTY, 0x40, 0x04, 0x00, 0x3F, 0x00, 0x00, 0x00 };
+        si446x_cmd(band, sizeof(band), NULL, 0);
+        si446x_cmd(freq, sizeof(freq), NULL, 0);
+    }
+
+    const uint8_t start_rx[] = { CMD_START_RX, 0x00, 0x00, 0x00, 0x00, 0x08, 0x08, 0x08 };
+    si446x_cmd(start_rx, sizeof(start_rx), NULL, 0);
+}
+
+static void si446x_start_ook_init(void) {
     gpio_set_level(PIN_SI446X_SDN, 1);
     vTaskDelay(pdMS_TO_TICKS(10));
     gpio_set_level(PIN_SI446X_SDN, 0);
@@ -124,32 +145,22 @@ static void si446x_start_ook_315_rx(void) {
         return;
     }
 
-    // 2. GPIO_PIN_CFG:
-    // GPIO0 = 0x21 (RX_STATE -> RF switch), GPIO1 = 0x00
-    // GPIO2 = 0x20 (TX_STATE -> RF switch), GPIO3 = 0x14 (RX_DATA -> ESP32 GPIO5)
+    // 2. GPIO_PIN_CFG: GPIO0=RX_STATE, GPIO2=TX_STATE, GPIO3=RX_DATA (-> ESP GPIO5)
     const uint8_t gpio_cfg[] = { CMD_GPIO_PIN_CFG, 0x21, 0x00, 0x20, 0x14, 0x00, 0x00, 0x00 };
     si446x_cmd(gpio_cfg, sizeof(gpio_cfg), NULL, 0);
 
-    // 3. MODEM_MOD_TYPE (0x20, 0x00): OOK (0x01) + Direct mode (0x08) = 0x09
+    // 3. OOK Direct Mode + Data Rate + AGC + OOK Slicer
     const uint8_t mod_type[] = { CMD_SET_PROPERTY, 0x20, 0x01, 0x00, 0x09 };
+    const uint8_t data_rate[] = { CMD_SET_PROPERTY, 0x20, 0x03, 0x03, 0x00, 0x27, 0x10 };
+    const uint8_t agc_ctrl[] = { CMD_SET_PROPERTY, 0x20, 0x01, 0x35, 0xE0 };
+    const uint8_t ook_pdtc[] = { CMD_SET_PROPERTY, 0x20, 0x02, 0x40, 0x29, 0x0C };
     si446x_cmd(mod_type, sizeof(mod_type), NULL, 0);
+    si446x_cmd(data_rate, sizeof(data_rate), NULL, 0);
+    si446x_cmd(agc_ctrl, sizeof(agc_ctrl), NULL, 0);
+    si446x_cmd(ook_pdtc, sizeof(ook_pdtc), NULL, 0);
 
-    // 4. MODEM_CLKGEN_BAND (0x20, 0x51): OUTDIV=12 (284-350 MHz band) -> 0x0B
-    const uint8_t clkgen_band[] = { CMD_SET_PROPERTY, 0x20, 0x01, 0x51, 0x0B };
-    si446x_cmd(clkgen_band, sizeof(clkgen_band), NULL, 0);
-
-    // 5. FREQ_CONTROL = 315.000 MHz (INTE=0x3F, FRAC=0x000000)
-    const uint8_t freq_cfg[] = {
-        CMD_SET_PROPERTY, 0x40, 0x04, 0x00,
-        0x3F, 0x00, 0x00, 0x00
-    };
-    si446x_cmd(freq_cfg, sizeof(freq_cfg), NULL, 0);
-
-    // 6. START_RX on channel 0, stay in RX
-    const uint8_t start_rx[] = { CMD_START_RX, 0x00, 0x00, 0x00, 0x00, 0x08, 0x08, 0x08 };
-    si446x_cmd(start_rx, sizeof(start_rx), NULL, 0);
-
-    ESP_LOGI(TAG, "Si4464 OOK 315.00 MHz Direct RX ready (GPIO0=RX_SW, GPIO2=TX_SW, GPIO3->GPIO5).");
+    si446x_set_ook_freq(false); // Start at 315 MHz
+    ESP_LOGI(TAG, "Si4464 Dual-Band OOK (315 & 433.92 MHz) ready.");
 }
 
 static void IRAM_ATTR rxdata_isr_handler(void *arg) {
@@ -214,13 +225,14 @@ extern "C" void app_main(void) {
     ESP_LOGI(TAG, "=== Si4464 315.00 MHz Remote Learner ===");
 
     si446x_init_gpio_and_spi();
-    si446x_start_ook_315_rx();
+    si446x_start_ook_init();
     init_rxdata_interrupt();
 
     uint32_t learned[16] = {0};
     int learned_count = 0;
     uint32_t last_code = 0;
     int64_t last_print_us = 0;
+    bool is_433 = false;
 
     uint32_t rx_code = 0;
     while (1) {
@@ -255,13 +267,17 @@ extern "C" void app_main(void) {
             }
             if (sample_idx > 0) {
                 uint8_t n = sample_idx;
-                printf("315MHz RSSI=%d dBm | Edges=%lu | Pulses(us): ", rssi_dbm, (unsigned long)edges);
+                printf("[%s] RSSI=%d dBm | Edges=%lu | Pulses(us): ",
+                       is_433 ? "433.92M" : "315.00M", rssi_dbm, (unsigned long)edges);
                 for (uint8_t i = 0; i < n; i++) printf("%u ", sample_pulses[i]);
                 printf("\n");
                 sample_idx = 0;
             } else {
-                ESP_LOGI(TAG, "315MHz RSSI=%d dBm | Edges=0", rssi_dbm);
+                ESP_LOGI(TAG, "[%s] RSSI=%d dBm | Edges=0",
+                         is_433 ? "433.92M" : "315.00M", rssi_dbm);
             }
+            is_433 = !is_433;
+            si446x_set_ook_freq(is_433);
         }
     }
 }
