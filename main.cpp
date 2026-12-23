@@ -31,6 +31,7 @@ static const char *TAG = "SI4464_LEARN";
 
 static spi_device_handle_t si_spi = NULL;
 static QueueHandle_t rf_code_queue = NULL;
+static volatile uint32_t edge_count = 0;
 
 // ============================================================================
 // Si4464 SPI Helpers
@@ -152,6 +153,7 @@ static void IRAM_ATTR rxdata_isr_handler(void *arg) {
     static uint32_t high_dur = 0;
     static bool synced = false;
 
+    edge_count++;
     int64_t now = esp_timer_get_time();
     uint32_t dur = (uint32_t)(now - last_time);
     last_time = now;
@@ -221,7 +223,8 @@ extern "C" void app_main(void) {
     uint32_t rx_code = 0;
     while (1) {
         if (xQueueReceive(rf_code_queue, &rx_code, pdMS_TO_TICKS(1000))) {
-            int64_t now = esp_timer_get_time();
+            edge_count++;
+    int64_t now = esp_timer_get_time();
             if (rx_code == last_code && (now - last_print_us) < 400000) {
                 continue; // Debounce repeated frames
             }
@@ -247,6 +250,11 @@ extern "C" void app_main(void) {
                          learned_count, (unsigned long)rx_code,
                          (unsigned long)(rx_code >> 4), (unsigned long)(rx_code & 0xF));
             }
+        } else {
+            uint32_t edges = edge_count;
+            edge_count = 0;
+            ESP_LOGI(TAG, "Dang cho... Edges/s=%lu | GPIO5=%d",
+                     (unsigned long)edges, gpio_get_level(PIN_SI446X_RXDATA));
         }
     }
 }
